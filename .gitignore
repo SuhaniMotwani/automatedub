@@ -71,3 +71,18 @@ backend/*.pyc
 
 # Scratch/debug files
 scratch/
+
+# Local safety backups made by Antigravity
+stable_backup/
+*.bak
+
+# Extra environments (voice cloning, separation)
+venv*/
+
+# Cache files
+*.segments.json
+
+# Separation output (optional prompt D)
+separated/
+
+check_*.py
