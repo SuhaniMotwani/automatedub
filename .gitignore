@@ -86,3 +86,22 @@ venv*/
 separated/
 
 check_*.py
+
+
+# Voice cloning models and caches
+*.pth
+*.safetensors
+*.onnx
+tts_models/
+.local/
+.tts/
+
+# Other audio formats (reference clips, separation output)
+*.flac
+*.m4a
+*.ogg
+*.aac
+
+# Temporary worker job files from the XTTS worker
+xtts_jobs/
+*.job.json
