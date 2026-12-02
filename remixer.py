@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import wave
 from typing import Any, Dict, List, Optional
 
@@ -126,6 +127,70 @@ def _read_wav_samples(audio_path: str, target_sr: int = 24000) -> np.ndarray:
     return np.array([], dtype=np.float32)
 
 
+def _trim_trailing_silence_samples(
+    samples: np.ndarray,
+    sample_rate: int,
+    threshold: float = 150.0,
+) -> np.ndarray:
+    """Trims trailing digital silence from a float32 sample array, preserving a 50ms tail."""
+    if len(samples) == 0:
+        return samples
+    active_indices = np.where(np.abs(samples) > threshold)[0]
+    if len(active_indices) == 0:
+        return samples
+    last_active_idx = int(active_indices[-1])
+    pad_samples = int(round(0.05 * sample_rate))
+    keep_samples = min(len(samples), last_active_idx + 1 + pad_samples)
+    if keep_samples < len(samples) - pad_samples:
+        return samples[:keep_samples]
+    return samples
+
+
+def _atempo_samples(samples: np.ndarray, sample_rate: int, factor: float) -> np.ndarray:
+    """Applies pitch-preserving ffmpeg atempo speed-up to a float32 sample array."""
+    if len(samples) == 0 or factor <= 1.001:
+        return samples
+
+    temp_dir = tempfile.mkdtemp(prefix="remix_atempo_")
+    in_wav = os.path.join(temp_dir, "in.wav")
+    out_wav = os.path.join(temp_dir, "out.wav")
+    try:
+        int16_in = np.clip(samples, -32768.0, 32767.0).astype(np.int16)
+        with wave.open(in_wav, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(int16_in.tobytes())
+
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                in_wav,
+                "-filter:a",
+                f"atempo={factor:.4f}",
+                "-vn",
+                "-acodec",
+                "pcm_s16le",
+                "-ar",
+                str(sample_rate),
+                "-ac",
+                "1",
+                out_wav,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        sped = _read_wav_samples(out_wav, target_sr=sample_rate)
+        return _trim_trailing_silence_samples(sped, sample_rate)
+    except Exception:
+        return samples
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
 def stitch_audio_segments(
     segments: List[Dict[str, Any]],
     target_duration: float,
@@ -137,14 +202,17 @@ def stitch_audio_segments(
 
     Guarantees that:
     - Each segment's synthesized audio is placed at its own segment["start"] timestamp on the
-      output timeline (not sequentially appended), with silence filling any gaps.
-    - If a segment's audio is longer than the time available before the next segment starts,
-      a warning is logged (without truncating or incorrectly shifting the audio).
+      output timeline when there is no overlap, with silence filling any gaps.
+    - If a clip would run past the next segment's start, the next segment is delayed just
+      enough to begin after the previous clip ends plus an ~80ms gap (delay capped at 2.0s).
+    - Delays do not accumulate: as soon as a later segment has enough natural gap, it returns
+      to its own original start time.
+    - If even the capped 2.0s delay cannot avoid an overlap, a pitch-preserving ffmpeg atempo
+      speed-up (up to 1.15x) is applied to the clip without cutting any words.
     - Prints each segment's placement: "[remix] segment at {start}s placed at timeline position {actual_position}s".
     - Silence is strictly placed from 0:00 up to the first segment's start time (lead-in silence).
     - Silence is preserved in any gaps between consecutive segments.
     - Silence is padded after the last segment through to the end of target_duration.
-    - Slightly overlapping segments are smoothly blended without digital clipping.
 
     Args:
         segments: List of segment dicts with 'start', 'end', and 'audio_path'.
@@ -170,11 +238,34 @@ def stitch_audio_segments(
     # Sort segments chronologically by start time
     sorted_segments = sorted(segments, key=lambda s: _parse_time_value(s.get("start", 0.0)))
 
+    gap_seconds = 0.08
+    max_delay_seconds = 2.0
+    max_extra_speedup = 1.15
+
+    clips_shifted = 0
+    largest_shift = 0.0
+    clips_sped_up = 0
+    unresolved_overlaps = 0
+
+    scheduled_start: Optional[float] = None
+    total_clips = len(sorted_segments)
+    last_progress_pct = 0
+
     for idx, seg in enumerate(sorted_segments):
         raw_start = seg.get("start", 0.0)
-        start_time = max(0.0, _parse_time_value(raw_start))
-        start_idx = int(round(start_time * sample_rate))
+        orig_start = max(0.0, _parse_time_value(raw_start))
+
+        placed_start = orig_start if scheduled_start is None else scheduled_start
+        shift = max(0.0, placed_start - orig_start)
+        if shift > 1e-3:
+            clips_shifted += 1
+            if shift > largest_shift:
+                largest_shift = shift
+
+        start_idx = int(round(placed_start * sample_rate))
         if start_idx >= total_samples:
+            seg["placed_start"] = round(placed_start, 4)
+            seg["placed_end"] = round(placed_start, 4)
             continue
 
         actual_position = start_idx / sample_rate
@@ -182,13 +273,13 @@ def stitch_audio_segments(
         # Determine display strings to preserve formatting (e.g. 8.0, 25.0, 0.53)
         if isinstance(raw_start, (int, float)):
             start_display = raw_start
-            actual_display = raw_start if float(raw_start) == actual_position else round(actual_position, 3)
+            actual_display = raw_start if abs(float(raw_start) - actual_position) < 1e-6 else round(actual_position, 3)
         elif isinstance(raw_start, str):
             clean_str = raw_start.strip().rstrip("s").strip()
             start_display = clean_str
-            actual_display = clean_str if float(start_time) == actual_position else round(actual_position, 3)
+            actual_display = clean_str if abs(float(orig_start) - actual_position) < 1e-6 else round(actual_position, 3)
         else:
-            start_display = round(start_time, 3)
+            start_display = round(orig_start, 3)
             actual_display = round(actual_position, 3)
 
         print(
@@ -200,35 +291,82 @@ def stitch_audio_segments(
         clip = _read_wav_samples(audio_path, target_sr=sample_rate) if audio_path else np.array([], dtype=np.float32)
         clip_dur = len(clip) / sample_rate if len(clip) > 0 else 0.0
 
-        # Check if segment audio is longer than time available before next segment starts
+        # Check and resolve overlap against the next segment's start
         if idx < len(sorted_segments) - 1:
             next_seg = sorted_segments[idx + 1]
             raw_next_start = next_seg.get("start", 0.0)
-            next_start = max(0.0, _parse_time_value(raw_next_start))
-            if next_start >= start_time:
-                time_available = next_start - start_time
-                if clip_dur > time_available + 1e-3:
-                    next_display = (
-                        raw_next_start
-                        if isinstance(raw_next_start, (int, float))
-                        else raw_next_start.strip().rstrip("s")
-                        if isinstance(raw_next_start, str)
-                        else round(next_start, 3)
-                    )
-                    warn_msg = (
-                        f"[remix] Warning: segment at {start_display}s audio duration ({clip_dur:.2f}s) "
-                        f"exceeds available time ({time_available:.2f}s) before next segment at {next_display}s"
-                    )
-                    logger.warning(warn_msg)
-                    print(warn_msg, flush=True)
+            next_orig_start = max(0.0, _parse_time_value(raw_next_start))
+
+            if len(clip) > 0 and (actual_position + clip_dur) > (next_orig_start + 1e-3):
+                # Strip trailing digital silence first so silence padding doesn't cause false shifts
+                clip = _trim_trailing_silence_samples(clip, sample_rate)
+                clip_dur = len(clip) / sample_rate
+
+            if len(clip) > 0 and (actual_position + clip_dur) > (next_orig_start + 1e-3):
+                max_next_start = next_orig_start + max_delay_seconds
+                max_allowed_end = max_next_start - gap_seconds
+
+                # If even the capped 2.0s delay cannot avoid a clash (or keep the 80ms gap), apply extra speed-up
+                if (actual_position + clip_dur) > (max_allowed_end + 1e-3):
+                    avail = max_allowed_end - actual_position
+                    if avail > 0.1:
+                        extra_factor = min(max_extra_speedup, clip_dur / avail)
+                    else:
+                        extra_factor = max_extra_speedup
+
+                    if extra_factor > 1.005:
+                        sped_clip = _atempo_samples(clip, sample_rate, extra_factor)
+                        if len(sped_clip) > 0 and len(sped_clip) < len(clip):
+                            clip = sped_clip
+                            clip_dur = len(clip) / sample_rate
+                            clips_sped_up += 1
+
+                placed_end = actual_position + clip_dur
+                if placed_end > (next_orig_start + 1e-3):
+                    desired_next_start = placed_end + gap_seconds
+                    delay = min(max_delay_seconds, desired_next_start - next_orig_start)
+                    scheduled_start = next_orig_start + delay
+
+                    if placed_end > (scheduled_start + 1e-3):
+                        unresolved_overlaps += 1
+                        next_display = (
+                            raw_next_start
+                            if isinstance(raw_next_start, (int, float))
+                            else raw_next_start.strip().rstrip("s")
+                            if isinstance(raw_next_start, str)
+                            else round(next_orig_start, 3)
+                        )
+                        warn_msg = (
+                            f"[remix] Warning: segment at {start_display}s ends at {placed_end:.2f}s "
+                            f"and still overlaps next segment at {next_display}s (delayed to {scheduled_start:.2f}s)"
+                        )
+                        print(warn_msg, flush=True)
+                else:
+                    scheduled_start = next_orig_start
+            else:
+                # Natural gap is sufficient; next segment returns to its original start time
+                scheduled_start = next_orig_start
+
+        placed_end = actual_position + clip_dur
+        seg["placed_start"] = round(actual_position, 4)
+        seg["placed_end"] = round(placed_end, 4)
 
         if len(clip) > 0:
             end_idx = min(total_samples, start_idx + len(clip))
             valid_clip_len = end_idx - start_idx
 
-            # Mix samples into the buffer and record active speech frames (smooth additive mixing without truncating)
+            # Mix samples into the buffer and record active speech frames
             buffer[start_idx:end_idx] += clip[:valid_clip_len]
             active_mask[start_idx:end_idx] = True
+
+        if total_clips > 0:
+            pct_bucket = (int(((idx + 1) / total_clips) * 100) // 10) * 10
+            if pct_bucket >= 10 and pct_bucket > last_progress_pct:
+                last_progress_pct = pct_bucket
+                print(
+                    f"[remix] Stitching progress: {pct_bucket}% ({idx + 1}/{total_clips} clips)...",
+                    flush=True,
+                )
 
     # Clip to valid int16 audio bounds
     int16_audio = np.clip(buffer, -32768.0, 32767.0).astype(np.int16)
@@ -263,6 +401,10 @@ def stitch_audio_segments(
         "lead_in_silence": lead_in_sec,
         "gap_silence": gap_sec,
         "lead_out_silence": lead_out_sec,
+        "clips_shifted": clips_shifted,
+        "largest_shift": largest_shift,
+        "clips_sped_up": clips_sped_up,
+        "unresolved_overlaps": unresolved_overlaps,
     }
 
     return int16_audio, stats
@@ -313,6 +455,7 @@ def remix(video_path: str, segments: List[Dict[str, Any]], output_path: str) -> 
 
     try:
         # 2. Stitch segments into one full-length audio track with full timeline tracking
+        t_stitch_start = time.perf_counter()
         audio_samples, stats = stitch_audio_segments(
             segments=segments,
             target_duration=video_dur,
@@ -331,9 +474,11 @@ def remix(video_path: str, segments: List[Dict[str, Any]], output_path: str) -> 
             wf.setsampwidth(2)
             wf.setframerate(sample_rate)
             wf.writeframes(audio_samples.tobytes())
+        stitch_elapsed = time.perf_counter() - t_stitch_start
 
         # 3. Remux into video: replace audio, copy video stream (-c:v copy)
         print("[remix] muxing audio into final video...", flush=True)
+        t_mux_start = time.perf_counter()
 
         ffmpeg_cmd = [
             "ffmpeg",
@@ -362,6 +507,7 @@ def remix(video_path: str, segments: List[Dict[str, Any]], output_path: str) -> 
             stderr=subprocess.PIPE,
             text=True,
         )
+        mux_elapsed = time.perf_counter() - t_mux_start
 
         if proc.returncode != 0:
             raise RemixError(f"FFmpeg remuxing failed: {proc.stderr.strip()}")
@@ -378,6 +524,17 @@ def remix(video_path: str, segments: List[Dict[str, Any]], output_path: str) -> 
 
         print(
             f"[remix] Dubbed video successfully created: {abs_output_path} ({size_str})",
+            flush=True,
+        )
+        print(
+            f"[remix] Overlap summary: {stats['clips_shifted']} clips shifted "
+            f"(largest shift: {stats['largest_shift']:.2f}s), "
+            f"{stats['clips_sped_up']} clips sped up, "
+            f"{stats['unresolved_overlaps']} unresolved overlaps",
+            flush=True,
+        )
+        print(
+            f"[remix] Timing: stitching={stitch_elapsed:.3f}s, final mux={mux_elapsed:.3f}s",
             flush=True,
         )
 

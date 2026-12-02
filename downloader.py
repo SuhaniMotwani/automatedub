@@ -1,8 +1,10 @@
 import os
+import re
 import subprocess
 import sys
+from urllib.parse import parse_qs, urlparse
 import wave
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import yt_dlp
 from yt_dlp.utils import YoutubeDLError
@@ -13,7 +15,75 @@ class DownloadError(Exception):
     pass
 
 
-def download_video(url: str, output_dir: str) -> Dict[str, Any]:
+def _extract_youtube_id(url: str) -> Optional[str]:
+    """Extracts a YouTube video ID from standard URL formats without network calls."""
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if host in ("youtu.be", "www.youtu.be"):
+            vid = parsed.path.strip("/").split("/")[0]
+            if re.match(r"^[A-Za-z0-9_-]{6,20}$", vid):
+                return vid
+        if "youtube.com" in host or "youtube-nocookie.com" in host:
+            if parsed.path == "/watch":
+                qs = parse_qs(parsed.query)
+                vid = (qs.get("v") or [None])[0]
+                if vid and re.match(r"^[A-Za-z0-9_-]{6,20}$", vid):
+                    return vid
+            for prefix in ("/shorts/", "/embed/", "/v/", "/live/"):
+                if parsed.path.startswith(prefix):
+                    vid = parsed.path[len(prefix):].split("/")[0]
+                    if vid and re.match(r"^[A-Za-z0-9_-]{6,20}$", vid):
+                        return vid
+    except Exception:
+        pass
+    return None
+
+
+def _find_cached_media(abs_output_dir: str, video_id: str) -> Optional[Tuple[str, str]]:
+    """Checks if both video and 16kHz WAV for video_id already exist and are non-empty."""
+    if not video_id or not os.path.isdir(abs_output_dir):
+        return None
+
+    video_path: Optional[str] = None
+    mp4_candidate = os.path.join(abs_output_dir, f"{video_id}.mp4")
+    if os.path.exists(mp4_candidate) and os.path.getsize(mp4_candidate) > 0:
+        video_path = mp4_candidate
+    else:
+        for fname in os.listdir(abs_output_dir):
+            if (
+                fname.startswith(f"{video_id}.")
+                and not fname.endswith((".wav", ".json", ".part", ".ytdl", ".temp"))
+            ):
+                cand = os.path.join(abs_output_dir, fname)
+                if os.path.isfile(cand) and os.path.getsize(cand) > 0:
+                    video_path = cand
+                    break
+
+    if not video_path:
+        return None
+
+    audio_path = os.path.splitext(video_path)[0] + ".wav"
+    if os.path.exists(audio_path) and os.path.getsize(audio_path) > 0:
+        return os.path.abspath(video_path), os.path.abspath(audio_path)
+
+    return None
+
+
+def _get_wav_duration(audio_path: str) -> float:
+    """Returns duration of a WAV file in seconds."""
+    try:
+        with wave.open(audio_path, "rb") as wf:
+            n_frames = wf.getnframes()
+            frame_rate = wf.getframerate()
+            if frame_rate > 0:
+                return float(n_frames / frame_rate)
+    except Exception:
+        pass
+    return 0.0
+
+
+def download_video(url: str, output_dir: str, use_cache: bool = True) -> Dict[str, Any]:
     """
     Downloads the best-quality video from a given URL (e.g. YouTube) and
     extracts a 16kHz mono WAV audio track suitable for speech recognition (Whisper).
@@ -38,6 +108,20 @@ def download_video(url: str, output_dir: str) -> Dict[str, Any]:
     url = url.strip()
     abs_output_dir = os.path.abspath(output_dir)
     os.makedirs(abs_output_dir, exist_ok=True)
+
+    # Fast local cache check before any network activity
+    if use_cache:
+        fast_vid = _extract_youtube_id(url)
+        if fast_vid:
+            cached = _find_cached_media(abs_output_dir, fast_vid)
+            if cached:
+                cached_video, cached_audio = cached
+                print("[download] Using cached files", flush=True)
+                return {
+                    "video_path": cached_video,
+                    "audio_path": cached_audio,
+                    "duration": _get_wav_duration(cached_audio),
+                }
 
     last_percent = -1
     current_download_filename: Optional[str] = None
@@ -75,10 +159,25 @@ def download_video(url: str, output_dir: str) -> Dict[str, Any]:
         "noprogress": True,
         "progress_hooks": [_progress_hook],
         "js_runtimes": {"node": {}},
+        "overwrites": not use_cache,
     }
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            if use_cache:
+                info_probe = ydl.extract_info(url, download=False)
+                probe_id = info_probe.get("id") if info_probe else None
+                if probe_id:
+                    cached = _find_cached_media(abs_output_dir, probe_id)
+                    if cached:
+                        cached_video, cached_audio = cached
+                        print("[download] Using cached files", flush=True)
+                        dur = float((info_probe or {}).get("duration") or _get_wav_duration(cached_audio))
+                        return {
+                            "video_path": cached_video,
+                            "audio_path": cached_audio,
+                            "duration": dur,
+                        }
             info = ydl.extract_info(url, download=True)
     except YoutubeDLError as err:
         raise DownloadError(f"Failed to download video from '{url}': {err}") from err

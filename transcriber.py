@@ -5,6 +5,7 @@ Uses faster-whisper (CTranslate2-backed Whisper) for high-performance,
 low-latency speech transcription and translation.
 """
 
+import json
 import logging
 import os
 import sys
@@ -63,7 +64,7 @@ def _setup_cuda_env() -> None:
 _setup_cuda_env()
 
 import torch
-from faster_whisper import WhisperModel
+from faster_whisper import BatchedInferencePipeline, WhisperModel
 
 
 def _format_timestamp(seconds: float) -> str:
@@ -74,7 +75,12 @@ def _format_timestamp(seconds: float) -> str:
     return f"{hrs:02d}:{mins:02d}:{secs:02d}"
 
 
-def transcribe(audio_path: str, model_size: str = "medium") -> List[Dict[str, Any]]:
+def transcribe(
+    audio_path: str,
+    model_size: str = "medium",
+    fast_transcribe: bool = False,
+    use_cache: bool = True,
+) -> List[Dict[str, Any]]:
     """
     Transcribe and translate an audio track into English segments using faster-whisper.
 
@@ -127,6 +133,17 @@ def transcribe(audio_path: str, model_size: str = "medium") -> List[Dict[str, An
     if os.path.getsize(audio_path) == 0:
         raise ValueError(f"Audio file is empty: {audio_path}")
 
+    cache_path = f"{os.path.abspath(audio_path)}.{model_size}.segments.json"
+    if use_cache and os.path.exists(cache_path) and os.path.getsize(cache_path) > 0:
+        try:
+            with open(cache_path, "r", encoding="utf-8") as cf:
+                cached = json.load(cf)
+            if isinstance(cached, list):
+                print("[transcribe] Using cached transcript", flush=True)
+                return cached
+        except Exception:
+            pass
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
     compute_type = "float16" if device == "cuda" else "int8"
 
@@ -142,15 +159,28 @@ def transcribe(audio_path: str, model_size: str = "medium") -> List[Dict[str, An
         "speech_pad_ms": 400,
     }
 
-    print(f"[transcribe] Processing audio: {audio_path}...", flush=True)
-    segments_gen, info = model.transcribe(
-        audio_path,
-        task="translate",
-        beam_size=5,
-        vad_filter=True,
-        vad_parameters=active_vad_params,
-        word_timestamps=True,
-    )
+    if fast_transcribe:
+        print(f"[transcribe] Processing audio (batched fast mode, batch_size=12): {audio_path}...", flush=True)
+        batched_model = BatchedInferencePipeline(model=model)
+        segments_gen, info = batched_model.transcribe(
+            audio_path,
+            task="translate",
+            beam_size=5,
+            vad_filter=True,
+            vad_parameters=active_vad_params,
+            word_timestamps=True,
+            batch_size=12,
+        )
+    else:
+        print(f"[transcribe] Processing audio: {audio_path}...", flush=True)
+        segments_gen, info = model.transcribe(
+            audio_path,
+            task="translate",
+            beam_size=5,
+            vad_filter=True,
+            vad_parameters=active_vad_params,
+            word_timestamps=True,
+        )
 
     detected_lang = info.language
     lang_prob = info.language_probability
@@ -250,6 +280,12 @@ def transcribe(audio_path: str, model_size: str = "medium") -> List[Dict[str, An
                 print(warn_msg, flush=True)
 
     print(f"[transcribe] Transcription complete. Generated {len(results)} segments.", flush=True)
+    if use_cache:
+        try:
+            with open(cache_path, "w", encoding="utf-8") as cf:
+                json.dump(results, cf, indent=2, ensure_ascii=False)
+        except Exception as cache_err:
+            logger.warning(f"Failed to write transcript cache '{cache_path}': {cache_err}")
     return results
 
 
