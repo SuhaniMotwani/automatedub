@@ -22,6 +22,7 @@ import synthesizer
 import transcriber
 import utils
 from utils import print_stage_header
+import voice_cloner
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -77,6 +78,18 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=False,
         help="Disable download and transcript caching and force fresh runs.",
     )
+    parser.add_argument(
+        "--clone-voice",
+        action="store_true",
+        default=False,
+        help="Opt-in zero-shot voice cloning using Coqui XTTS-v2 (default: off, uses edge-tts).",
+    )
+    parser.add_argument(
+        "--reference-clip",
+        type=str,
+        default=None,
+        help="Optional custom speaker reference audio clip path for --clone-voice.",
+    )
     return parser.parse_args(argv)
 
 
@@ -88,6 +101,8 @@ def run_pipeline(
     fast_transcribe: bool = False,
     tts_concurrency: int = 8,
     no_cache: bool = False,
+    clone_voice: bool = False,
+    reference_clip: Optional[str] = None,
 ) -> str:
     """
     Executes the full automated dubbing pipeline:
@@ -102,6 +117,8 @@ def run_pipeline(
         fast_transcribe: If True, use BatchedInferencePipeline for faster transcription.
         tts_concurrency: Max concurrent edge-tts synthesis calls (default: 8).
         no_cache: If True, bypass download and transcript caches.
+        clone_voice: If True, use XTTS-v2 zero-shot voice cloning (falls back to edge-tts).
+        reference_clip: Optional user-supplied speaker reference WAV/MP3 path.
 
     Returns:
         The absolute path to the final dubbed video file.
@@ -170,17 +187,33 @@ def run_pipeline(
     print_stage_header(3, "SYNTHESIZE SPEECH")
     stage_start = time.time()
     try:
-        synth_kwargs: Dict[str, Any] = {
-            "segments": segments,
-            "output_dir": abs_output_dir,
-            "source_audio_path": audio_path,
-            "tts_concurrency": tts_concurrency,
-        }
-        # When not provided by user, do NOT pass gender so auto-detection is used
-        if voice_gender is not None:
-            synth_kwargs["gender"] = voice_gender
+        if clone_voice:
+            print(
+                f"[main] Voice mode: clone-voice (XTTS-v2) | "
+                f"reference_clip={reference_clip or 'auto-select'}",
+                flush=True,
+            )
+            segments = voice_cloner.clone_and_synthesize(
+                segments=segments,
+                output_dir=abs_output_dir,
+                source_audio_path=audio_path,
+                reference_clip=reference_clip,
+                gender=voice_gender,
+                tts_concurrency=tts_concurrency,
+            )
+        else:
+            print("[main] Voice mode: edge-tts (default)", flush=True)
+            synth_kwargs: Dict[str, Any] = {
+                "segments": segments,
+                "output_dir": abs_output_dir,
+                "source_audio_path": audio_path,
+                "tts_concurrency": tts_concurrency,
+            }
+            # When not provided by user, do NOT pass gender so auto-detection is used
+            if voice_gender is not None:
+                synth_kwargs["gender"] = voice_gender
 
-        segments = synthesizer.synthesize_segments(**synth_kwargs)
+            segments = synthesizer.synthesize_segments(**synth_kwargs)
     except Exception as err:
         print(f"[main] Speech synthesis failed: {err}", file=sys.stderr, flush=True)
         sys.exit(1)
@@ -264,6 +297,8 @@ def main() -> None:
         fast_transcribe=args.fast_transcribe,
         tts_concurrency=args.tts_concurrency,
         no_cache=args.no_cache,
+        clone_voice=args.clone_voice,
+        reference_clip=args.reference_clip,
     )
 
 

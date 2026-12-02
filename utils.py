@@ -28,7 +28,11 @@ class SegmentDict(TypedDict, total=False):
         end: End timestamp in seconds (float).
         text: Original transcribed source text (str).
         english_text: Translated English text to be synthesized (str).
+        lang: Detected source language code (str).
         audio_path: Optional path to the synthesized speech WAV clip (str).
+        audio_duration: Optional final duration of the synthesized WAV clip in seconds (float).
+        placed_start: Optional timeline placement start in seconds after overlap resolution (float).
+        placed_end: Optional timeline placement end in seconds after overlap resolution (float).
         word_starts: Optional list of word-level timestamp dicts.
         source_audio_path: Optional path to the original extracted audio track.
     """
@@ -36,7 +40,11 @@ class SegmentDict(TypedDict, total=False):
     end: float
     text: str
     english_text: str
+    lang: Optional[str]
     audio_path: Optional[str]
+    audio_duration: Optional[float]
+    placed_start: Optional[float]
+    placed_end: Optional[float]
     word_starts: Optional[List[Dict[str, Any]]]
     source_audio_path: Optional[str]
 
@@ -50,7 +58,11 @@ class Segment:
     end: float
     text: str = ""
     english_text: str = ""
+    lang: Optional[str] = None
     audio_path: Optional[str] = None
+    audio_duration: Optional[float] = None
+    placed_start: Optional[float] = None
+    placed_end: Optional[float] = None
     word_starts: Optional[List[Dict[str, Any]]] = None
     source_audio_path: Optional[str] = None
 
@@ -67,8 +79,16 @@ class Segment:
             "text": self.text,
             "english_text": self.english_text or self.text,
         }
+        if self.lang is not None:
+            d["lang"] = self.lang
         if self.audio_path is not None:
             d["audio_path"] = self.audio_path
+        if self.audio_duration is not None:
+            d["audio_duration"] = self.audio_duration
+        if self.placed_start is not None:
+            d["placed_start"] = self.placed_start
+        if self.placed_end is not None:
+            d["placed_end"] = self.placed_end
         if self.word_starts is not None:
             d["word_starts"] = self.word_starts
         if self.source_audio_path is not None:
@@ -83,7 +103,11 @@ class Segment:
             end=float(d.get("end", 0.0)),
             text=str(d.get("text") or ""),
             english_text=str(d.get("english_text") or d.get("text") or ""),
+            lang=d.get("lang"),
             audio_path=d.get("audio_path"),
+            audio_duration=d.get("audio_duration"),
+            placed_start=d.get("placed_start"),
+            placed_end=d.get("placed_end"),
             word_starts=d.get("word_starts"),
             source_audio_path=d.get("source_audio_path"),
         )
