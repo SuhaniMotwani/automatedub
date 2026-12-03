@@ -105,3 +105,13 @@ tts_models/
 # Temporary worker job files from the XTTS worker
 xtts_jobs/
 *.job.json
+
+
+# More video/audio formats and download leftovers
+*.webm
+*.mov
+*.avi
+*.opus
+*.part
+*.ytdl
+*.temp
