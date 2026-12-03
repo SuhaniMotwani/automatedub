@@ -8,13 +8,14 @@ without re-encoding the video stream (-c:v copy).
 
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import wave
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -39,6 +40,48 @@ def _parse_time_value(val: Any) -> float:
 class RemixError(Exception):
     """Exception raised when audio stitching or video remuxing fails."""
     pass
+
+
+class BackgroundMixError(RemixError):
+    """Exception raised when background mixing fails validation or ffmpeg execution."""
+    pass
+
+
+def _measure_audio_peak_and_duration(media_path: str) -> Tuple[float, float, float]:
+    """
+    Measures decoded audio peak amplitude (linear 0..1), peak dB, and audio duration (s)
+    using ffmpeg volumedetect (with -vn so video is not decoded).
+    """
+    cmd = ["ffmpeg", "-i", media_path, "-vn", "-af", "volumedetect", "-f", "null", "-"]
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    stderr_text = proc.stderr or ""
+    max_vol_db = -120.0
+    peak_linear = 0.0
+    m_vol = re.search(r"max_volume:\s*([-\d.]+|-inf)\s*dB", stderr_text)
+    if m_vol:
+        val_str = m_vol.group(1)
+        if val_str != "-inf":
+            try:
+                max_vol_db = float(val_str)
+                peak_linear = float(10.0 ** (max_vol_db / 20.0))
+            except ValueError:
+                pass
+
+    audio_dur = 0.0
+    time_matches = re.findall(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", stderr_text)
+    if time_matches:
+        h, m, s = time_matches[-1]
+        audio_dur = float(h) * 3600.0 + float(m) * 60.0 + float(s)
+    if audio_dur <= 0.0:
+        audio_dur = get_video_duration(media_path)
+
+    return peak_linear, max_vol_db, audio_dur
 
 
 def get_video_duration(video_path: str) -> float:
@@ -410,7 +453,12 @@ def stitch_audio_segments(
     return int16_audio, stats
 
 
-def remix(video_path: str, segments: List[Dict[str, Any]], output_path: str) -> str:
+def remix(
+    video_path: str,
+    segments: List[Dict[str, Any]],
+    output_path: str,
+    background_path: Optional[str] = None,
+) -> str:
     """
     Stitches all segment audio clips into one full-length audio track and replaces
     the original audio in video_path, WITHOUT re-encoding the video stream (-c:v copy).
@@ -419,17 +467,22 @@ def remix(video_path: str, segments: List[Dict[str, Any]], output_path: str) -> 
     - Lead-in silence from 0:00 up to segments[0]["start"] is preserved.
     - Silence gaps between all segments and trailing silence through video end are preserved.
     - Handles duration differences between video and audio by padding or trimming cleanly.
+    - When background_path is provided, mixes stitched dub (0 dB) over background (~-3 dB)
+      with light sidechain ducking in one ffmpeg step at 44.1 kHz stereo AAC, and validates
+      mixed peak amplitude and duration.
 
     Args:
         video_path: Path to the original input video.
         segments: List of segment dicts containing 'start', 'end', and 'audio_path'.
         output_path: Path where the final dubbed video will be written.
+        background_path: Optional path to separated no_vocals stereo background WAV.
 
     Returns:
         The absolute path to the written output video.
 
     Raises:
         RemixError: If input video is missing or ffmpeg remuxing fails.
+        BackgroundMixError: If background mixing or post-mix validation fails.
     """
     if not video_path or not os.path.exists(video_path):
         raise RemixError(f"Input video file not found: {video_path}")
@@ -477,29 +530,69 @@ def remix(video_path: str, segments: List[Dict[str, Any]], output_path: str) -> 
         stitch_elapsed = time.perf_counter() - t_stitch_start
 
         # 3. Remux into video: replace audio, copy video stream (-c:v copy)
-        print("[remix] muxing audio into final video...", flush=True)
-        t_mux_start = time.perf_counter()
+        if background_path is not None:
+            if not os.path.exists(background_path) or os.path.getsize(background_path) == 0:
+                raise BackgroundMixError(f"Background audio file not found or empty: {background_path}")
+            print("[remix] muxing dubbed audio + ducked background track into final video...", flush=True)
+            t_mux_start = time.perf_counter()
+            filter_complex = (
+                "[1:a]aresample=44100,aformat=channel_layouts=stereo,volume=1.0,asplit=2[dub_mix][dub_sc];"
+                "[2:a]aresample=44100,aformat=channel_layouts=stereo,apad,volume=-3dB[bg_in];"
+                "[bg_in][dub_sc]sidechaincompress=threshold=0.02:ratio=3:attack=20:release=250:makeup=1[bg_ducked];"
+                "[dub_mix][bg_ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
+            )
+            ffmpeg_cmd = [
+                "ffmpeg",
+                "-y",
+                "-i",
+                video_path,
+                "-i",
+                stitched_wav,
+                "-i",
+                background_path,
+                "-filter_complex",
+                filter_complex,
+                "-map",
+                "0:v:0",
+                "-map",
+                "[aout]",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-shortest",
+                abs_output_path,
+            ]
+        else:
+            print("[remix] muxing audio into final video...", flush=True)
+            t_mux_start = time.perf_counter()
 
-        ffmpeg_cmd = [
-            "ffmpeg",
-            "-y",
-            "-i",
-            video_path,
-            "-i",
-            stitched_wav,
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-c:v",
-            "copy",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-shortest",
-            abs_output_path,
-        ]
+            ffmpeg_cmd = [
+                "ffmpeg",
+                "-y",
+                "-i",
+                video_path,
+                "-i",
+                stitched_wav,
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-shortest",
+                abs_output_path,
+            ]
 
         proc = subprocess.run(
             ffmpeg_cmd,
@@ -510,10 +603,38 @@ def remix(video_path: str, segments: List[Dict[str, Any]], output_path: str) -> 
         mux_elapsed = time.perf_counter() - t_mux_start
 
         if proc.returncode != 0:
+            if background_path is not None:
+                raise BackgroundMixError(f"FFmpeg background mix+mux failed: {proc.stderr.strip()}")
             raise RemixError(f"FFmpeg remuxing failed: {proc.stderr.strip()}")
 
         if not os.path.exists(abs_output_path) or os.path.getsize(abs_output_path) == 0:
+            if background_path is not None:
+                raise BackgroundMixError(f"Mixed output video file was not created or is empty: {abs_output_path}")
             raise RemixError(f"Output video file was not created or is empty: {abs_output_path}")
+
+        if background_path is not None:
+            peak_linear, max_vol_db, mixed_dur = _measure_audio_peak_and_duration(abs_output_path)
+            print(
+                f"[remix] Mixed audio check: peak={peak_linear:.4f} ({max_vol_db:.1f} dB), "
+                f"duration={mixed_dur:.2f}s (video={video_dur:.2f}s)",
+                flush=True,
+            )
+            if peak_linear < 0.001:
+                try:
+                    os.remove(abs_output_path)
+                except OSError:
+                    pass
+                raise BackgroundMixError(
+                    f"Mixed audio is silent (peak={peak_linear:.6f} < 0.001)"
+                )
+            if abs(mixed_dur - video_dur) > 1.0:
+                try:
+                    os.remove(abs_output_path)
+                except OSError:
+                    pass
+                raise BackgroundMixError(
+                    f"Mixed audio duration ({mixed_dur:.2f}s) differs from video ({video_dur:.2f}s) by > 1.0s"
+                )
 
         # 4. Confirm output file written with size
         file_size_bytes = os.path.getsize(abs_output_path)

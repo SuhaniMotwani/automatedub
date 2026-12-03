@@ -17,12 +17,19 @@ from typing import Any, Dict, List, Optional
 import downloader
 from downloader import DownloadError
 import remixer
-from remixer import RemixError
+from remixer import BackgroundMixError, RemixError
+import separator
+from separator import SeparationError
 import synthesizer
 import transcriber
 import utils
 from utils import print_stage_header
 import voice_cloner
+
+
+class _VoiceCloneFallbackSignal(Exception):
+    """Internal signal used when voice_cloner triggers a whole-run fallback to edge-tts."""
+    pass
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -90,6 +97,18 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=None,
         help="Optional custom speaker reference audio clip path for --clone-voice.",
     )
+    parser.add_argument(
+        "--keep-background",
+        action="store_true",
+        default=False,
+        help="Separate original vocals/background with Demucs and keep background audio under the dub (default: off).",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        default=False,
+        help="Stop the run if any optional feature (--clone-voice, --keep-background) fails instead of falling back.",
+    )
     return parser.parse_args(argv)
 
 
@@ -103,6 +122,8 @@ def run_pipeline(
     no_cache: bool = False,
     clone_voice: bool = False,
     reference_clip: Optional[str] = None,
+    keep_background: bool = False,
+    strict: bool = False,
 ) -> str:
     """
     Executes the full automated dubbing pipeline:
@@ -116,9 +137,11 @@ def run_pipeline(
         model_size: Whisper model size ('small', 'medium', 'large-v3', etc.).
         fast_transcribe: If True, use BatchedInferencePipeline for faster transcription.
         tts_concurrency: Max concurrent edge-tts synthesis calls (default: 8).
-        no_cache: If True, bypass download and transcript caches.
+        no_cache: If True, bypass download, transcript, and background separation caches.
         clone_voice: If True, use XTTS-v2 zero-shot voice cloning (falls back to edge-tts).
         reference_clip: Optional user-supplied speaker reference WAV/MP3 path.
+        keep_background: If True, preserve original background/music track via Demucs + ducked remix.
+        strict: If True, stop with an error instead of falling back when an optional feature fails.
 
     Returns:
         The absolute path to the final dubbed video file.
@@ -127,6 +150,9 @@ def run_pipeline(
     abs_output_dir = os.path.abspath(output_dir)
     os.makedirs(abs_output_dir, exist_ok=True)
     stage_timings: Dict[str, float] = {}
+    voice_mode = "default"
+    background_mode = "none"
+    fallbacks: List[str] = []
 
     # -------------------------------------------------------------------------
     # STAGE 1: DOWNLOAD
@@ -186,6 +212,16 @@ def run_pipeline(
     # -------------------------------------------------------------------------
     print_stage_header(3, "SYNTHESIZE SPEECH")
     stage_start = time.time()
+    synth_kwargs: Dict[str, Any] = {
+        "segments": segments,
+        "output_dir": abs_output_dir,
+        "source_audio_path": audio_path,
+        "tts_concurrency": tts_concurrency,
+    }
+    # When not provided by user, do NOT pass gender so auto-detection is used
+    if voice_gender is not None:
+        synth_kwargs["gender"] = voice_gender
+
     try:
         if clone_voice:
             print(
@@ -193,27 +229,43 @@ def run_pipeline(
                 f"reference_clip={reference_clip or 'auto-select'}",
                 flush=True,
             )
-            segments = voice_cloner.clone_and_synthesize(
-                segments=segments,
-                output_dir=abs_output_dir,
-                source_audio_path=audio_path,
-                reference_clip=reference_clip,
-                gender=voice_gender,
-                tts_concurrency=tts_concurrency,
-            )
+            orig_vc_fallback = getattr(voice_cloner, "_fallback_edge_tts_whole_run", None)
+
+            def _raise_vc_fallback(*_args: Any, **_kwargs: Any) -> Any:
+                raise _VoiceCloneFallbackSignal("XTTS worker unavailable or produced no clips")
+
+            try:
+                if orig_vc_fallback is not None:
+                    voice_cloner._fallback_edge_tts_whole_run = _raise_vc_fallback
+                segments = voice_cloner.clone_and_synthesize(
+                    segments=segments,
+                    output_dir=abs_output_dir,
+                    source_audio_path=audio_path,
+                    reference_clip=reference_clip,
+                    gender=voice_gender,
+                    tts_concurrency=tts_concurrency,
+                )
+                voice_mode = "cloned"
+            except Exception as vc_err:
+                if strict:
+                    print(f"[main] Strict mode: voice cloning failed: {vc_err}", file=sys.stderr, flush=True)
+                    sys.exit(1)
+                print(
+                    f"[main] WARNING: voice cloning failed: {vc_err}; using the default voice",
+                    flush=True,
+                )
+                voice_mode = "default"
+                fallbacks.append("voice")
+                segments = synthesizer.synthesize_segments(**synth_kwargs)
+            finally:
+                if orig_vc_fallback is not None:
+                    voice_cloner._fallback_edge_tts_whole_run = orig_vc_fallback
         else:
             print("[main] Voice mode: edge-tts (default)", flush=True)
-            synth_kwargs: Dict[str, Any] = {
-                "segments": segments,
-                "output_dir": abs_output_dir,
-                "source_audio_path": audio_path,
-                "tts_concurrency": tts_concurrency,
-            }
-            # When not provided by user, do NOT pass gender so auto-detection is used
-            if voice_gender is not None:
-                synth_kwargs["gender"] = voice_gender
-
+            voice_mode = "default"
             segments = synthesizer.synthesize_segments(**synth_kwargs)
+    except SystemExit:
+        raise
     except Exception as err:
         print(f"[main] Speech synthesis failed: {err}", file=sys.stderr, flush=True)
         sys.exit(1)
@@ -226,10 +278,33 @@ def run_pipeline(
     )
 
     # -------------------------------------------------------------------------
-    # STAGE 4: REMIX
+    # STAGE 4: REMIX (with optional background separation + ducked mix)
     # -------------------------------------------------------------------------
     print_stage_header(4, "REMIX & MUX")
     stage_start = time.time()
+
+    background_path: Optional[str] = None
+    if keep_background:
+        try:
+            background_path = separator.separate_background(
+                video_path=video_path,
+                output_dir=abs_output_dir,
+                use_cache=not no_cache,
+            )
+        except Exception as sep_err:
+            if strict:
+                print(
+                    f"[main] Strict mode: background preservation failed: {sep_err}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                sys.exit(1)
+            print(
+                f"[main] WARNING: background preservation failed: {sep_err}; using the plain dub",
+                flush=True,
+            )
+            background_path = None
+            fallbacks.append("background")
 
     # Determine output video file name in output_dir
     video_basename = os.path.splitext(os.path.basename(video_path))[0]
@@ -237,7 +312,35 @@ def run_pipeline(
     final_video_path = os.path.join(abs_output_dir, final_video_name)
 
     try:
-        remixed_path = remixer.remix(video_path, segments, final_video_path)
+        if background_path is not None:
+            try:
+                remixed_path = remixer.remix(
+                    video_path,
+                    segments,
+                    final_video_path,
+                    background_path=background_path,
+                )
+                background_mode = "kept"
+            except (BackgroundMixError, RemixError, Exception) as mix_err:
+                if strict:
+                    print(
+                        f"[main] Strict mode: background preservation failed: {mix_err}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    sys.exit(1)
+                print(
+                    f"[main] WARNING: background preservation failed: {mix_err}; using the plain dub",
+                    flush=True,
+                )
+                background_mode = "none"
+                if "background" not in fallbacks:
+                    fallbacks.append("background")
+                remixed_path = remixer.remix(video_path, segments, final_video_path)
+        else:
+            remixed_path = remixer.remix(video_path, segments, final_video_path)
+    except SystemExit:
+        raise
     except RemixError as err:
         print(f"[main] Remixing failed: {err}", file=sys.stderr, flush=True)
         sys.exit(1)
@@ -258,6 +361,7 @@ def run_pipeline(
     total_elapsed = time.time() - total_start_time
     mins = int(total_elapsed // 60)
     secs = total_elapsed % 60
+    fallbacks_str = ",".join(fallbacks) if fallbacks else "none"
     print("\n" + "=" * 50, flush=True)
     print("[main] Pipeline finished successfully!", flush=True)
     print(
@@ -268,6 +372,10 @@ def run_pipeline(
         flush=True,
     )
     print(f"[main] Total elapsed time: {total_elapsed:.2f}s ({mins}m {secs:.2f}s)", flush=True)
+    print(
+        f"[main] Features applied: voice={voice_mode}, background={background_mode}, fallbacks={fallbacks_str}",
+        flush=True,
+    )
     print(f"[main] Final dubbed video: {remixed_path}", flush=True)
     print("=" * 50 + "\n", flush=True)
 
@@ -299,6 +407,8 @@ def main() -> None:
         no_cache=args.no_cache,
         clone_voice=args.clone_voice,
         reference_clip=args.reference_clip,
+        keep_background=args.keep_background,
+        strict=args.strict,
     )
 
 
